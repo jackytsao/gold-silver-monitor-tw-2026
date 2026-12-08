@@ -1,341 +1,19 @@
 
-const MODEL = "@cf/zai-org/glm-4.7-flash";
-
-const XAUS =
-  "https://xaus.com/api/v1/spot?currency=TWD&unit=oz&compact=1";
-
-const SB_SPOT =
-  "https://standardbullion.com/spot-prices.json";
-
-const HISTORY = metal =>
-  `https://standardbullion.com/api/v1/market/history?metal=${metal}&range=5y`;
-
-const json = (data, status = 200) =>
-  new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store"
-    }
-  });
-
-async function getJSON(url) {
-  const r = await fetch(url, {
-    headers: { accept: "application/json" }
-  });
-
-  if (!r.ok) {
-    throw new Error(`資料來源錯誤 ${r.status}: ${url}`);
-  }
-
-  return r.json();
-}
-
-// 統一歷史日期格式
-function normalizeDate(value) {
-  if (value === undefined || value === null) return null;
-
-  let date;
-
-  if (typeof value === "number" || /^\d+$/.test(String(value))) {
-    const n = Number(value);
-
-    // 判斷 Unix 秒或毫秒
-    date = new Date(n < 1e12 ? n * 1000 : n);
-  } else {
-    date = new Date(value);
-  }
-
-  if (!Number.isFinite(date.getTime())) return null;
-
-  return date.toISOString().slice(0, 10);
-}
-
-// 整理歷史資料
-function normalizeHistory(points) {
-  if (!Array.isArray(points)) return [];
-
-  const map = new Map();
-
-  for (const p of points) {
-    const date = normalizeDate(
-      p.t ?? p.date ?? p.timestamp ?? p.time
-    );
-
-    const price = Number(p.price);
-
-    if (!date || !Number.isFinite(price) || price <= 0) {
-      continue;
-    }
-
-    // 同一天有多筆資料時保留最後一筆
-    map.set(date, { date, price });
-  }
-
-  return [...map.values()].sort((a, b) =>
-    a.date.localeCompare(b.date)
-  );
-}
-
-// 檢查歷史資料涵蓋期間
-function historyCoverage(points) {
-  if (!points.length) {
-    return {
-      count: 0,
-      firstDate: null,
-      latestDate: null,
-      spanDays: 0,
-      spanYears: 0,
-      sufficient: false
-    };
-  }
-
-  const first = new Date(points[0].date);
-  const last = new Date(points.at(-1).date);
-
-  const spanDays = Math.max(
-    0,
-    (last - first) / 86400000
-  );
-
-  const spanYears = spanDays / 365.2425;
-
-  return {
-    count: points.length,
-    firstDate: points[0].date,
-    latestDate: points.at(-1).date,
-    spanDays: Math.round(spanDays),
-    spanYears: Number(spanYears.toFixed(2)),
-    sufficient: points.length >= 200 && spanYears >= 4.5
-  };
-}
-
-// 歷史價格統計
-function stats(points) {
-  const values = points.map(p => p.price);
-
-  const coverage = historyCoverage(points);
-
-  if (values.length < 30) {
-    return {
-      ...coverage,
-      sufficient: false
-    };
-  }
-
-  const sorted = [...values].sort((a, b) => a - b);
-
-  const avg = n => {
-    const a = values.slice(-n);
-
-    return a.reduce((s, v) => s + v, 0) / a.length;
-  };
-
-  const pct = n => {
-    if (values.length <= n) return null;
-
-    return (
-      (values.at(-1) / values[values.length - 1 - n] - 1) *
-      100
-    );
-  };
-
-  const quantile = p =>
-    sorted[Math.floor((sorted.length - 1) * p)];
-
-  const latest = values.at(-1);
-
-  return {
-    ...coverage,
-    sufficient: coverage.sufficient,
-
-    latest,
-    latestDate: points.at(-1).date,
-
-    ma20: values.length >= 20 ? avg(20) : null,
-    ma50: values.length >= 50 ? avg(50) : null,
-    ma200: values.length >= 200 ? avg(200) : null,
-
-    return20d: pct(20),
-    return60d: pct(60),
-    return200d: pct(200),
-
-    low5y: sorted[0],
-    high5y: sorted.at(-1),
-
-    percentile5y:
-      coverage.sufficient
-        ? sorted.filter(v => v <= latest).length /
-          sorted.length * 100
-        : null,
-
-    q25: quantile(0.25),
-    median: quantile(0.5),
-    q75: quantile(0.75)
-  };
-}
-
-// 依照日期配對計算歷史金銀比
-function historicalRatio(gold, silver) {
-  const sMap = new Map(
-    silver.map(p => [p.date, p.price])
-  );
-
-  return gold
-    .map(p => {
-      const s = sMap.get(p.date);
-
-      if (!(p.price > 0 && s > 0)) return null;
-
-      return {
-        date: p.date,
-        ratio: p.price / s
-      };
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.date.localeCompare(b.date));
-}
-
-// 計算金銀比統計
-function ratioStats(ratios, current) {
-  const values = ratios.map(p => p.ratio);
-
-  const coverage = historyCoverage(
-    ratios.map(p => ({
-      date: p.date,
-      price: p.ratio
-    }))
-  );
-
-  const sorted = [...values].sort((a, b) => a - b);
-
-  const enough =
-    coverage.sufficient &&
-    values.length >= 200;
-
-  return {
-    ...coverage,
-
-    current,
-
-    historicalCount: values.length,
-
-    percentile5y: enough
-      ? sorted.filter(v => v <= current).length /
-        sorted.length * 100
-      : null,
-
-    low5y: sorted.length ? sorted[0] : null,
-
-    median5y: sorted.length
-      ? sorted[Math.floor(sorted.length / 2)]
-      : null,
-
-    high5y: sorted.length ? sorted.at(-1) : null,
-
-    latestHistoryDate: ratios.at(-1)?.date || null,
-
-    historicalLatest: ratios.at(-1)?.ratio || null,
-
-    sufficient: enough
-  };
-}
-
-// 取得完整市場資料
-async function getMarketData() {
-  const [
-    spot,
-    sb,
-    goldHistory,
-    silverHistory
-  ] = await Promise.all([
-    getJSON(XAUS),
-    getJSON(SB_SPOT),
-    getJSON(HISTORY("XAU")),
-    getJSON(HISTORY("XAG"))
-  ]);
-
-  const gold = Number(spot.spot_usd_oz);
-  const silver = Number(spot.silver_usd_oz);
-
-  if (!(gold > 0 && silver > 0)) {
-    throw new Error("XAUS 即時金銀價格資料不完整");
-  }
-
-  const fx = Number(spot.fx_rate);
-  const twdGold = Number(spot.xau?.price);
-
-  const gp = normalizeHistory(goldHistory.points);
-  const sp = normalizeHistory(silverHistory.points);
-
-  const ratios = historicalRatio(gp, sp);
-
-  const ratio = gold / silver;
-
-  const goldCoverage = historyCoverage(gp);
-  const silverCoverage = historyCoverage(sp);
-
-  const rStats = ratioStats(ratios, ratio);
-
-  return {
-    time: new Date().toISOString(),
-
-    source: "XAUS + Standard Bullion",
-
-    xauUsd: gold,
-    xagUsd: silver,
-    ratio,
-
-    usdTwd: fx > 0 ? fx : null,
-
-    xauTwdPerOz:
-      twdGold > 0 ? twdGold : null,
-
-    goldStats: stats(gp),
-    silverStats: stats(sp),
-
-    ratioHistory: rStats,
-
-    historyQuality: {
-      gold: goldCoverage,
-      silver: silverCoverage,
-
-      ratio: {
-        count: ratios.length,
-        firstDate: ratios[0]?.date || null,
-        latestDate: ratios.at(-1)?.date || null,
-        sufficient: rStats.sufficient
-      }
-    },
-
-    dataFreshness: {
-      xausUpdated: spot.updated_at || null,
-      xausState: spot.data_state?.status || null,
-
-      standardBullionUpdated:
-        sb.updated || null,
-
-      standardBullionAttribution:
-        sb.attribution || null
-    }
-  };
-}
-
 // AI 市場分析
 async function analyze(env, market) {
-  const quality = market.historyQuality;
+  const quality = market.historyQuality || {};
 
   const qualityWarning = [];
 
-  if (!quality.gold.sufficient) {
+  if (!quality.gold?.sufficient) {
     qualityWarning.push("黃金五年歷史資料涵蓋不足");
   }
 
-  if (!quality.silver.sufficient) {
+  if (!quality.silver?.sufficient) {
     qualityWarning.push("白銀五年歷史資料涵蓋不足");
   }
 
-  if (!quality.ratio.sufficient) {
+  if (!quality.ratio?.sufficient) {
     qualityWarning.push("金銀比五年歷史配對資料不足");
   }
 
@@ -396,310 +74,52 @@ ${qualityWarning.length
 ${JSON.stringify(market)}
 `;
 
-  const result = await env.AI.run(MODEL, {
-    messages: [
-      {
-        role: "system",
-        content:
-          "你是嚴謹、保守、重視數據品質的貴金屬市場分析師。"
-      },
-      {
-        role: "user",
-        content: prompt
-      }
-    ],
-    max_tokens: 1800,
-    temperature: 0.2
-  });
+  let result;
 
-  const response =
-    result.response || result.result;
-
-  if (!response) {
-    throw new Error(
-      "Workers AI 未回傳有效分析內容：" +
-      JSON.stringify(result)
-    );
-  }
-
-  return response;
-}
-
-// LINE 推播
-async function pushLine(env, message) {
-  const userId =
-    await env.SETTINGS.get("LINE_USER_ID");
-
-  if (!userId) {
-    throw new Error(
-      "尚未取得 LINE 使用者 ID，請先加入官方帳號並傳送訊息"
-    );
-  }
-
-  const r = await fetch(
-    "https://api.line.me/v2/bot/message/push",
-    {
-      method: "POST",
-
-      headers: {
-        Authorization:
-          `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`,
-        "Content-Type": "application/json"
-      },
-
-      body: JSON.stringify({
-        to: userId,
-        messages: [{
-          type: "text",
-          text: message.slice(0, 4900)
-        }]
-      })
-    }
-  );
-
-  if (!r.ok) {
-    throw new Error(
-      `LINE 推播失敗：${r.status} ${await r.text()}`
-    );
-  }
-}
-
-// 每日 AI 報告
-async function dailyReport(env) {
-  const market = await getMarketData();
-
-  const report = await analyze(env, market);
-
-  const message =
-    `【AI 金銀市場每日分析】\n` +
-    `資料時間：${market.time}\n\n` +
-    `黃金 XAU/USD：${market.xauUsd}\n` +
-    `白銀 XAG/USD：${market.xagUsd}\n` +
-    `金銀比：${market.ratio.toFixed(2)}\n` +
-    `USD/TWD：${market.usdTwd ?? "資料不足"}\n\n` +
-    `${report}\n\n` +
-    `資料來源：XAUS、Standard Bullion`;
-
-  await env.SETTINGS.put("LAST_REPORT", message);
-
-  await env.SETTINGS.put(
-    "LAST_MARKET",
-    JSON.stringify(market)
-  );
-
-  await pushLine(env, message);
-
-  return {
-    success: true,
-    market,
-    report
-  };
-}
-
-// LINE 簽章驗證
-async function verifyLine(request, body, secret) {
-  const signature =
-    request.headers.get("x-line-signature");
-
-  if (!signature || !secret) return false;
-
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    {
-      name: "HMAC",
-      hash: "SHA-256"
-    },
-    false,
-    ["sign"]
-  );
-
-  const digest = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    new TextEncoder().encode(body)
-  );
-
-  const expected = btoa(
-    String.fromCharCode(...new Uint8Array(digest))
-  );
-
-  return signature === expected;
-}
-
-// LINE Webhook
-async function webhook(request, env) {
-  const body = await request.text();
-
-  if (!(await verifyLine(
-    request,
-    body,
-    env.LINE_CHANNEL_SECRET
-  ))) {
-    return new Response(
-      "Invalid signature",
-      { status: 401 }
-    );
-  }
-
-  const data = JSON.parse(body);
-
-  for (const event of data.events || []) {
-    const userId = event.source?.userId;
-
-    if (
-      userId &&
-      ["follow", "message"].includes(event.type)
-    ) {
-      await env.SETTINGS.put(
-        "LINE_USER_ID",
-        userId
-      );
-    }
-  }
-
-  return new Response("OK");
-}
-
-// 每小時行情監控
-async function hourlyCheck(env) {
-  const market = await getMarketData();
-
-  const previousRaw =
-    await env.SETTINGS.get("LAST_HOURLY_MARKET");
-
-  await env.SETTINGS.put(
-    "LAST_HOURLY_MARKET",
-    JSON.stringify(market)
-  );
-
-  if (!previousRaw) return;
-
-  const previous = JSON.parse(previousRaw);
-
-  if (
-    !(previous.xauUsd > 0) ||
-    !(previous.xagUsd > 0) ||
-    !(previous.ratio > 0)
-  ) {
-    return;
-  }
-
-  const goldMove = Math.abs(
-    (market.xauUsd / previous.xauUsd - 1) * 100
-  );
-
-  const silverMove = Math.abs(
-    (market.xagUsd / previous.xagUsd - 1) * 100
-  );
-
-  const ratioMove = Math.abs(
-    (market.ratio / previous.ratio - 1) * 100
-  );
-
-  if (
-    goldMove >= 1 ||
-    silverMove >= 1.5 ||
-    ratioMove >= 1.5
-  ) {
-    const report = await analyze(env, market);
-
-    await pushLine(
-      env,
-      `【金銀市場重大變化提醒】\n` +
-      `黃金一小時變動：${goldMove.toFixed(2)}%\n` +
-      `白銀一小時變動：${silverMove.toFixed(2)}%\n` +
-      `金銀比變動：${ratioMove.toFixed(2)}%\n\n` +
-      report
-    );
-  }
-}
-
-// Worker 主程式
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-
-    try {
-      // LINE Webhook
-      if (
-        url.pathname === "/webhook" &&
-        request.method === "POST"
-      ) {
-        return await webhook(request, env);
-      }
-
-      // 健康檢查
-      if (url.pathname === "/api/health") {
-        return json({
-          status: "ok",
-          ai: Boolean(env.AI),
-          kv: Boolean(env.SETTINGS),
-          assets: Boolean(env.ASSETS)
-        });
-      }
-
-      // 行情測試
-      if (url.pathname === "/api/market") {
-        const market = await getMarketData();
-
-        return json({
-          success: true,
-          market
-        });
-      }
-
-      // 最新報告讀取
-      if (url.pathname === "/api/report") {
-        const report =
-          await env.SETTINGS.get("LAST_REPORT");
-
-        return json({
-          success: true,
-          report: report || null
-        });
-      }
-
-      // 管理員手動執行 AI 分析
-      if (url.pathname === "/api/analyze") {
-        if (
-          !env.ADMIN_SECRET ||
-          request.headers.get("Authorization") !==
-            `Bearer ${env.ADMIN_SECRET}`
-        ) {
-          return json({
-            error: "Unauthorized"
-          }, 401);
+  try {
+    result = await env.AI.run(MODEL, {
+      messages: [
+        {
+          role: "system",
+          content:
+            "你是嚴謹、保守、重視數據品質的貴金屬市場分析師。請使用繁體中文回答。"
+        },
+        {
+          role: "user",
+          content: prompt
         }
-
-        const result = await dailyReport(env);
-
-        return json(result);
-      }
-
-      // 靜態網站
-      if (env.ASSETS) {
-        return env.ASSETS.fetch(request);
-      }
-
-      return new Response(
-        "Not found",
-        { status: 404 }
-      );
-
-    } catch (error) {
-      return json({
-        success: false,
-        error: error.message || "Unknown error"
-      }, 500);
-    }
-  },
-
-  async scheduled(controller, env, ctx) {
-    if (controller.cron === "0 0 * * *") {
-      ctx.waitUntil(dailyReport(env));
-    } else {
-      ctx.waitUntil(hourlyCheck(env));
-    }
+      ],
+      max_completion_tokens: 1800,
+      temperature: 0.2
+    });
+  } catch (error) {
+    throw new Error(
+      "Cloudflare AI 呼叫失敗：" +
+      (error?.message || String(error))
+    );
   }
-};
+
+  // 兼容 GLM Chat Completions 與其他回傳格式
+  let response =
+    result?.choices?.[0]?.message?.content ??
+    result?.response ??
+    result?.result ??
+    null;
+
+  // 部分模型可能以文字區塊陣列回傳
+  if (Array.isArray(response)) {
+    response = response
+      .map(item => item.text || "")
+      .join("\n");
+  }
+
+  if (typeof response !== "string" ||
+      !response.trim()) {
+    throw new Error(
+      "AI 沒有回傳有效文字。回傳結構：" +
+      JSON.stringify(result).slice(0, 1500)
+    );
+  }
+
+  return response.trim();
+}
