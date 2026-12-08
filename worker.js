@@ -7,7 +7,7 @@ const XAUS =
 const SB_SPOT =
   "https://standardbullion.com/spot-prices.json";
 
-const HISTORY = (metal) =>
+const HISTORY = metal =>
   `https://standardbullion.com/api/v1/market/history?metal=${metal}&range=5y`;
 
 const json = (data, status = 200) =>
@@ -21,9 +21,7 @@ const json = (data, status = 200) =>
 
 async function getJSON(url) {
   const r = await fetch(url, {
-    headers: {
-      "accept": "application/json"
-    }
+    headers: { accept: "application/json" }
   });
 
   if (!r.ok) {
@@ -33,15 +31,94 @@ async function getJSON(url) {
   return r.json();
 }
 
+// 統一歷史日期格式
+function normalizeDate(value) {
+  if (value === undefined || value === null) return null;
+
+  let date;
+
+  if (typeof value === "number" || /^\d+$/.test(String(value))) {
+    const n = Number(value);
+
+    // 判斷 Unix 秒或毫秒
+    date = new Date(n < 1e12 ? n * 1000 : n);
+  } else {
+    date = new Date(value);
+  }
+
+  if (!Number.isFinite(date.getTime())) return null;
+
+  return date.toISOString().slice(0, 10);
+}
+
+// 整理歷史資料
+function normalizeHistory(points) {
+  if (!Array.isArray(points)) return [];
+
+  const map = new Map();
+
+  for (const p of points) {
+    const date = normalizeDate(
+      p.t ?? p.date ?? p.timestamp ?? p.time
+    );
+
+    const price = Number(p.price);
+
+    if (!date || !Number.isFinite(price) || price <= 0) {
+      continue;
+    }
+
+    // 同一天有多筆資料時保留最後一筆
+    map.set(date, { date, price });
+  }
+
+  return [...map.values()].sort((a, b) =>
+    a.date.localeCompare(b.date)
+  );
+}
+
+// 檢查歷史資料涵蓋期間
+function historyCoverage(points) {
+  if (!points.length) {
+    return {
+      count: 0,
+      firstDate: null,
+      latestDate: null,
+      spanDays: 0,
+      spanYears: 0,
+      sufficient: false
+    };
+  }
+
+  const first = new Date(points[0].date);
+  const last = new Date(points.at(-1).date);
+
+  const spanDays = Math.max(
+    0,
+    (last - first) / 86400000
+  );
+
+  const spanYears = spanDays / 365.2425;
+
+  return {
+    count: points.length,
+    firstDate: points[0].date,
+    latestDate: points.at(-1).date,
+    spanDays: Math.round(spanDays),
+    spanYears: Number(spanYears.toFixed(2)),
+    sufficient: points.length >= 200 && spanYears >= 4.5
+  };
+}
+
 // 歷史價格統計
 function stats(points) {
-  const values = (Array.isArray(points) ? points : [])
-    .map(p => Number(p.price))
-    .filter(n => Number.isFinite(n) && n > 0);
+  const values = points.map(p => p.price);
+
+  const coverage = historyCoverage(points);
 
   if (values.length < 30) {
     return {
-      count: values.length,
+      ...coverage,
       sufficient: false
     };
   }
@@ -50,33 +127,45 @@ function stats(points) {
 
   const avg = n => {
     const a = values.slice(-n);
+
     return a.reduce((s, v) => s + v, 0) / a.length;
   };
 
   const pct = n => {
-    const i = Math.max(0, values.length - 1 - n);
-    return (values.at(-1) / values[i] - 1) * 100;
+    if (values.length <= n) return null;
+
+    return (
+      (values.at(-1) / values[values.length - 1 - n] - 1) *
+      100
+    );
   };
 
   const quantile = p =>
     sorted[Math.floor((sorted.length - 1) * p)];
 
+  const latest = values.at(-1);
+
   return {
-    count: values.length,
-    sufficient: values.length >= 200,
-    latest: values.at(-1),
-    ma20: avg(20),
-    ma50: avg(50),
+    ...coverage,
+    sufficient: coverage.sufficient,
+
+    latest,
+    latestDate: points.at(-1).date,
+
+    ma20: values.length >= 20 ? avg(20) : null,
+    ma50: values.length >= 50 ? avg(50) : null,
     ma200: values.length >= 200 ? avg(200) : null,
+
     return20d: pct(20),
     return60d: pct(60),
     return200d: pct(200),
+
     low5y: sorted[0],
     high5y: sorted.at(-1),
 
     percentile5y:
-      values.length >= 200
-        ? sorted.filter(v => v <= values.at(-1)).length /
+      coverage.sufficient
+        ? sorted.filter(v => v <= latest).length /
           sorted.length * 100
         : null,
 
@@ -86,26 +175,70 @@ function stats(points) {
   };
 }
 
-// 計算歷史金銀比
+// 依照日期配對計算歷史金銀比
 function historicalRatio(gold, silver) {
   const sMap = new Map(
-    silver.map(p => [
-      String(p.t).slice(0, 10),
-      Number(p.price)
-    ])
+    silver.map(p => [p.date, p.price])
   );
 
   return gold
     .map(p => {
-      const date = String(p.t).slice(0, 10);
-      const g = Number(p.price);
-      const s = sMap.get(date);
+      const s = sMap.get(p.date);
 
-      return g > 0 && s > 0
-        ? { date, ratio: g / s }
-        : null;
+      if (!(p.price > 0 && s > 0)) return null;
+
+      return {
+        date: p.date,
+        ratio: p.price / s
+      };
     })
-    .filter(Boolean);
+    .filter(Boolean)
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// 計算金銀比統計
+function ratioStats(ratios, current) {
+  const values = ratios.map(p => p.ratio);
+
+  const coverage = historyCoverage(
+    ratios.map(p => ({
+      date: p.date,
+      price: p.ratio
+    }))
+  );
+
+  const sorted = [...values].sort((a, b) => a - b);
+
+  const enough =
+    coverage.sufficient &&
+    values.length >= 200;
+
+  return {
+    ...coverage,
+
+    current,
+
+    historicalCount: values.length,
+
+    percentile5y: enough
+      ? sorted.filter(v => v <= current).length /
+        sorted.length * 100
+      : null,
+
+    low5y: sorted.length ? sorted[0] : null,
+
+    median5y: sorted.length
+      ? sorted[Math.floor(sorted.length / 2)]
+      : null,
+
+    high5y: sorted.length ? sorted.at(-1) : null,
+
+    latestHistoryDate: ratios.at(-1)?.date || null,
+
+    historicalLatest: ratios.at(-1)?.ratio || null,
+
+    sufficient: enough
+  };
 }
 
 // 取得完整市場資料
@@ -126,34 +259,23 @@ async function getMarketData() {
   const silver = Number(spot.silver_usd_oz);
 
   if (!(gold > 0 && silver > 0)) {
-    throw new Error(
-      "即時金銀價格資料不完整，請檢查 XAUS API 回傳格式"
-    );
+    throw new Error("XAUS 即時金銀價格資料不完整");
   }
-
-  const ratio = gold / silver;
 
   const fx = Number(spot.fx_rate);
   const twdGold = Number(spot.xau?.price);
 
-  const gp = Array.isArray(goldHistory.points)
-    ? goldHistory.points
-    : [];
-
-  const sp = Array.isArray(silverHistory.points)
-    ? silverHistory.points
-    : [];
+  const gp = normalizeHistory(goldHistory.points);
+  const sp = normalizeHistory(silverHistory.points);
 
   const ratios = historicalRatio(gp, sp);
 
-  const ratioValues = ratios
-    .map(p => p.ratio)
-    .sort((a, b) => a - b);
+  const ratio = gold / silver;
 
-  const ratioPercentile = ratioValues.length >= 200
-    ? ratioValues.filter(v => v <= ratio).length /
-      ratioValues.length * 100
-    : null;
+  const goldCoverage = historyCoverage(gp);
+  const silverCoverage = historyCoverage(sp);
+
+  const rStats = ratioStats(ratios, ratio);
 
   return {
     time: new Date().toISOString(),
@@ -165,37 +287,34 @@ async function getMarketData() {
     ratio,
 
     usdTwd: fx > 0 ? fx : null,
-    xauTwdPerOz: twdGold > 0 ? twdGold : null,
+
+    xauTwdPerOz:
+      twdGold > 0 ? twdGold : null,
 
     goldStats: stats(gp),
     silverStats: stats(sp),
 
-    ratioHistory: {
-      count: ratios.length,
-      sufficient: ratios.length >= 200,
-      current: ratio,
-      percentile5y: ratioPercentile,
+    ratioHistory: rStats,
 
-      low5y: ratioValues.length
-        ? ratioValues[0]
-        : null,
+    historyQuality: {
+      gold: goldCoverage,
+      silver: silverCoverage,
 
-      median5y: ratioValues.length
-        ? ratioValues[Math.floor(ratioValues.length / 2)]
-        : null,
-
-      high5y: ratioValues.length
-        ? ratioValues.at(-1)
-        : null,
-
-      latestHistoryDate:
-        ratios.at(-1)?.date || null
+      ratio: {
+        count: ratios.length,
+        firstDate: ratios[0]?.date || null,
+        latestDate: ratios.at(-1)?.date || null,
+        sufficient: rStats.sufficient
+      }
     },
 
     dataFreshness: {
       xausUpdated: spot.updated_at || null,
       xausState: spot.data_state?.status || null,
-      standardBullionUpdated: sb.updated || null,
+
+      standardBullionUpdated:
+        sb.updated || null,
+
       standardBullionAttribution:
         sb.attribution || null
     }
@@ -204,45 +323,76 @@ async function getMarketData() {
 
 // AI 市場分析
 async function analyze(env, market) {
+  const quality = market.historyQuality;
+
+  const qualityWarning = [];
+
+  if (!quality.gold.sufficient) {
+    qualityWarning.push("黃金五年歷史資料涵蓋不足");
+  }
+
+  if (!quality.silver.sufficient) {
+    qualityWarning.push("白銀五年歷史資料涵蓋不足");
+  }
+
+  if (!quality.ratio.sufficient) {
+    qualityWarning.push("金銀比五年歷史配對資料不足");
+  }
+
   const prompt = `
-你是一位謹慎的貴金屬市場分析研究員。
+你是一位嚴謹、保守的貴金屬市場分析研究員。
 
-請使用繁體中文，根據下列真實市場數據分析黃金與白銀。
+請使用繁體中文分析黃金與白銀。
 
-不可捏造數據、不可假裝有未提供的經濟數據。
+【重要規則】
 
-若歷史資料不足、資料來源過舊或來源不一致，
-必須明確說明。
+1. 不可捏造任何價格、經濟數據或歷史分位。
+2. 不可把缺失資料當成正常資料。
+3. 歷史資料不足時，必須降低信心程度。
+4. 不可把即時報價與歷史收盤價視為同一時間。
+5. 金銀比必須結合歷史分位及價格趨勢判斷。
+6. 不可只靠固定金銀比門檻決定買進。
+7. 不可保證獲利。
 
-金銀比必須結合五年歷史分位、趨勢與金銀各自技術狀態判斷，
-不可使用固定金銀比門檻直接下買進結論。
+使用者策略：
+黃金作為長期保值底倉，
+白銀作為主要獲利部位。
 
-使用者的策略：
-黃金作為長期保值底倉，白銀作為主要獲利部位。
+【資料品質警告】
+${qualityWarning.length
+  ? qualityWarning.join("\n")
+  : "目前歷史資料通過基本涵蓋期間檢查。"}
 
-分析應重視分批買入、風險控制與避免追高。
+【分析問題】
 
-請回答：
-
-1. 黃金目前適合分批買進、等待或觀望？理由？
-2. 白銀目前適合分批買進、等待或觀望？理由？
-3. 金銀比的歷史位置與方向代表什麼？
-4. 目前是否有白銀相對黃金的補漲條件？
-5. 台幣匯率對台灣買家的影響？
-6. 下一步應等待哪些條件？
+1. 黃金目前適合分批買進、等待或觀望？
+2. 白銀目前適合分批買進、等待或觀望？
+3. 金銀比目前的歷史位置及方向代表什麼？
+4. 白銀是否出現相對黃金的補漲條件？
+5. 美元兌台幣對台灣買家有何影響？
+6. 下一步應等待哪些買進條件？
 7. 整體風險及信心程度。
 
-每種金屬只能使用以下三種結論：
+【買進結論只能使用以下三種】
 
-「可分批布局」
-「等待回檔或確認」
-「觀望，避免追高」
+- 可分批布局
+- 等待回檔或確認
+- 觀望，避免追高
 
-請區分事實、推論與不確定性。
+【特別要求】
 
-不要保證獲利，不要給出虛構的目標價。
+若金銀比歷史分位為 null，
+不得自行估計五年歷史分位。
 
-市場資料：
+若歷史資料不足，
+必須明確指出缺少哪些資料，
+並將結論保守化。
+
+請區分：
+事實、推論、不確定性。
+
+【市場資料】
+
 ${JSON.stringify(market)}
 `;
 
@@ -262,14 +412,23 @@ ${JSON.stringify(market)}
     temperature: 0.2
   });
 
-  return result.response ||
-    result.result ||
-    JSON.stringify(result);
+  const response =
+    result.response || result.result;
+
+  if (!response) {
+    throw new Error(
+      "Workers AI 未回傳有效分析內容：" +
+      JSON.stringify(result)
+    );
+  }
+
+  return response;
 }
 
 // LINE 推播
 async function pushLine(env, message) {
-  const userId = await env.SETTINGS.get("LINE_USER_ID");
+  const userId =
+    await env.SETTINGS.get("LINE_USER_ID");
 
   if (!userId) {
     throw new Error(
@@ -283,7 +442,7 @@ async function pushLine(env, message) {
       method: "POST",
 
       headers: {
-        "Authorization":
+        Authorization:
           `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`,
         "Content-Type": "application/json"
       },
@@ -337,14 +496,12 @@ async function dailyReport(env) {
   };
 }
 
-// LINE Webhook 簽章驗證
+// LINE 簽章驗證
 async function verifyLine(request, body, secret) {
   const signature =
     request.headers.get("x-line-signature");
 
-  if (!signature || !secret) {
-    return false;
-  }
+  if (!signature || !secret) return false;
 
   const key = await crypto.subtle.importKey(
     "raw",
@@ -370,7 +527,7 @@ async function verifyLine(request, body, secret) {
   return signature === expected;
 }
 
-// LINE Webhook 接收
+// LINE Webhook
 async function webhook(request, env) {
   const body = await request.text();
 
@@ -449,7 +606,6 @@ async function hourlyCheck(env) {
 
     await pushLine(
       env,
-
       `【金銀市場重大變化提醒】\n` +
       `黃金一小時變動：${goldMove.toFixed(2)}%\n` +
       `白銀一小時變動：${silverMove.toFixed(2)}%\n` +
@@ -459,7 +615,7 @@ async function hourlyCheck(env) {
   }
 }
 
-// Cloudflare Worker 主程式
+// Worker 主程式
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -483,13 +639,24 @@ export default {
         });
       }
 
-      // 行情資料測試，不呼叫 AI、不推播 LINE
+      // 行情測試
       if (url.pathname === "/api/market") {
         const market = await getMarketData();
 
         return json({
           success: true,
           market
+        });
+      }
+
+      // 最新報告讀取
+      if (url.pathname === "/api/report") {
+        const report =
+          await env.SETTINGS.get("LAST_REPORT");
+
+        return json({
+          success: true,
+          report: report || null
         });
       }
 
@@ -510,7 +677,7 @@ export default {
         return json(result);
       }
 
-      // 網站靜態檔案
+      // 靜態網站
       if (env.ASSETS) {
         return env.ASSETS.fetch(request);
       }
@@ -528,7 +695,6 @@ export default {
     }
   },
 
-  // 定時任務
   async scheduled(controller, env, ctx) {
     if (controller.cron === "0 0 * * *") {
       ctx.waitUntil(dailyReport(env));
