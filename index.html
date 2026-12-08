@@ -1,0 +1,157 @@
+
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>金銀市場監測儀表板</title>
+<style>
+:root{color-scheme:dark;--bg:#101722;--panel:#1b2735;--muted:#9aabba;--gold:#e9bd58;--silver:#b9c8d8;--green:#46c99a;--red:#f07878}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#edf3f8;font-family:Arial,"Microsoft JhengHei",sans-serif}
+main{max-width:1100px;margin:auto;padding:30px 20px}
+header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:28px}
+h1{font-size:25px;margin:0 0 8px}
+.sub,.muted{color:var(--muted);font-size:13px}
+button{background:#d8aa46;color:#17202b;border:0;border-radius:8px;padding:11px 18px;font-weight:bold;cursor:pointer}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}
+.card{background:var(--panel);border:1px solid #2b3a4b;border-radius:14px;padding:22px;min-height:155px}
+.label{color:var(--muted);font-size:14px;margin-bottom:16px}
+.price{font-size:30px;font-weight:700;letter-spacing:-.5px;overflow-wrap:anywhere}
+.gold{color:var(--gold)}.silver{color:var(--silver)}
+.unit{font-size:13px;color:var(--muted);margin-top:8px}
+.section{margin-top:22px;background:var(--panel);border:1px solid #2b3a4b;border-radius:14px;padding:22px}
+h2{font-size:17px;margin:0 0 16px}
+.status{display:inline-flex;align-items:center;gap:8px;padding:7px 11px;border-radius:20px;background:#26384a;font-size:12px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--green)}
+.warning{color:#e9c778;line-height:1.8;font-size:13px}
+footer{margin-top:24px;color:var(--muted);font-size:12px;line-height:1.8}
+.error{color:var(--red)}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div>
+  <h1>🥇 金銀市場監測儀表板</h1>
+  <div class="sub">黃金・白銀・金銀比・美元／新台幣</div>
+ </div>
+ <button id="refresh">重新取得行情 ↻</button>
+</header>
+
+<div class="grid">
+ <div class="card">
+  <div class="label">黃金現貨 XAU/USD</div>
+  <div class="price gold" id="goldUSD">讀取中…</div>
+  <div class="unit">美元／金衡盎司</div>
+ </div>
+ <div class="card">
+  <div class="label">白銀現貨 XAG/USD</div>
+  <div class="price silver" id="silverUSD">讀取中…</div>
+  <div class="unit">美元／金衡盎司</div>
+ </div>
+ <div class="card">
+  <div class="label">金銀比 Gold / Silver</div>
+  <div class="price" id="ratio">讀取中…</div>
+  <div class="unit">每盎司黃金可換取的白銀盎司數</div>
+ </div>
+ <div class="card">
+  <div class="label">美元兌新台幣</div>
+  <div class="price" id="fx">讀取中…</div>
+  <div class="unit">USD / TWD</div>
+ </div>
+ <div class="card">
+  <div class="label">黃金現貨 XAU/TWD</div>
+  <div class="price gold" id="goldTWD">讀取中…</div>
+  <div class="unit">新台幣／金衡盎司</div>
+ </div>
+ <div class="card">
+  <div class="label">白銀現貨 XAG/TWD</div>
+  <div class="price silver" id="silverTWD">讀取中…</div>
+  <div class="unit">新台幣／金衡盎司</div>
+ </div>
+</div>
+
+<div class="section">
+ <h2>📡 行情資料狀態</h2>
+ <div class="status"><span class="dot" id="dot"></span><span id="state">正在連線</span></div>
+ <p class="muted" id="updated">尚未取得更新時間</p>
+ <p class="muted" id="source">資料來源：XAUS 公開行情 API</p>
+ <p class="muted" id="fxState"></p>
+</div>
+
+<div class="section">
+ <h2>📊 金銀比觀察區</h2>
+ <p id="ratioNote" class="warning">取得行情後顯示目前金銀比。</p>
+ <p class="muted">金銀比是觀察黃金與白銀相對價格的指標，不能單獨作為買賣依據。</p>
+</div>
+
+<footer>
+資料來源：XAUS（xaus.com）。行情為指示性市場中間價，並非交易所可成交報價。<br>
+本頁每小時自動更新一次；亦可按右上方按鈕手動更新。若資料來源異常，請留意資料狀態及更新時間。
+</footer>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const money = (n, digits=2) =>
+  Number.isFinite(n) ? n.toLocaleString("en-US",{minimumFractionDigits:digits,maximumFractionDigits:digits}) : "暫無資料";
+
+async function loadMarket(){
+  $("state").textContent = "正在取得最新行情…";
+  $("dot").style.background = "#e9bd58";
+  $("refresh").disabled = true;
+
+  try{
+    const response = await fetch("https://xaus.com/api/v1/spot?currency=TWD&unit=oz&compact=1");
+    if(!response.ok) throw new Error("行情服務回應 " + response.status);
+    const d = await response.json();
+
+    const goldUSD = Number(d.spot_usd_oz);
+    const silverUSD = Number(d.silver_usd_oz);
+    const ratio = Number(d.gold_silver_ratio);
+    const fx = Number(d.fx_rate);
+    const goldTWD = Number(d.xau?.price);
+    const silverTWD = silverUSD * fx;
+
+    $("goldUSD").textContent = "$" + money(goldUSD);
+    $("silverUSD").textContent = "$" + money(silverUSD);
+    $("ratio").textContent = money(ratio);
+    $("fx").textContent = money(fx,4);
+    $("goldTWD").textContent = "NT$ " + money(goldTWD);
+    $("silverTWD").textContent = "NT$ " + money(silverTWD);
+
+    const status = d.data_state?.status || "unknown";
+    $("state").textContent = status === "fresh" ? "行情資料正常" :
+      status === "stale" ? "注意：目前為舊資料" : "資料狀態：" + status;
+    $("dot").style.background = status === "fresh" ? "#46c99a" : "#f07878";
+
+    const timestamp = d.price_as_of || d.data_state?.as_of || d.updated_at;
+    $("updated").textContent = "行情時間：" +
+      (timestamp ? new Date(timestamp).toLocaleString("zh-TW",{timeZone:"Asia/Taipei"}) : "來源未提供");
+    $("source").textContent = "資料來源：" + (d.price_source || d.source || "XAUS") +
+      (d.data_state?.age_seconds != null ? "｜資料年齡：" + d.data_state.age_seconds + " 秒" : "");
+    $("fxState").textContent = d.fx_stale ? "匯率提醒：目前使用備援匯率，可能不是最新報價。" : "匯率資料：" + (d.fx_source || "XAUS");
+
+    if(Number.isFinite(ratio)){
+      let note = "目前金銀比為 " + money(ratio) + "。";
+      if(ratio >= 80) note += " 金銀比處於相對偏高區間，可持續觀察白銀相對黃金的表現。";
+      else if(ratio <= 60) note += " 金銀比處於相對偏低區間，可留意白銀相對黃金的強勢程度。";
+      else note += " 可持續觀察金銀比變化及趨勢。";
+      $("ratioNote").textContent = note;
+    }
+  }catch(error){
+    $("state").textContent = "連線失敗：" + error.message;
+    $("dot").style.background = "#f07878";
+    $("updated").textContent = "請稍後重新整理，勿將舊價格視為即時行情。";
+  }finally{
+    $("refresh").disabled = false;
+  }
+}
+
+$("refresh").addEventListener("click",loadMarket);
+loadMarket();
+setInterval(loadMarket,60*60*1000);
+</script>
+</body>
+</html>
