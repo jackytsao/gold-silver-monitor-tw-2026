@@ -36,6 +36,14 @@ async function getJSON(url) {
 function normalizeDate(value) {
   if (value === undefined || value === null) return null;
 
+  // 日期字串 YYYY-MM-DD 直接保留，避免時區轉換造成日期偏移
+  if (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}$/.test(value)
+  ) {
+    return value;
+  }
+
   let date;
 
   if (
@@ -75,12 +83,17 @@ function normalizeHistory(points) {
       continue;
     }
 
+    // 同一天若有多筆，保留最後讀取到的有效紀錄
     map.set(date, { date, price });
   }
 
   return [...map.values()].sort((a, b) =>
     a.date.localeCompare(b.date)
   );
+}
+
+function dateNumber(date) {
+  return Date.parse(`${date}T00:00:00Z`);
 }
 
 function historyCoverage(points) {
@@ -95,8 +108,8 @@ function historyCoverage(points) {
     };
   }
 
-  const first = new Date(points[0].date);
-  const last = new Date(points.at(-1).date);
+  const first = dateNumber(points[0].date);
+  const last = dateNumber(points.at(-1).date);
 
   const spanDays = Math.max(
     0,
@@ -147,6 +160,15 @@ function percentileRank(values, current) {
   );
 }
 
+function formatNumber(value, digits = 2) {
+  return Number.isFinite(value)
+    ? value.toLocaleString("en-US", {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits
+      })
+    : "資料不足";
+}
+
 // ---------- 歷史統計 ----------
 
 function stats(points, currentPrice) {
@@ -157,7 +179,7 @@ function stats(points, currentPrice) {
     return {
       ...coverage,
       sufficient: false,
-      latestPrice: currentPrice,
+      currentPrice,
       error: "歷史資料筆數不足"
     };
   }
@@ -195,6 +217,26 @@ function stats(points, currentPrice) {
     ? percentileRank(values, currentPrice)
     : null;
 
+  const q25 = sorted[
+    Math.floor((sorted.length - 1) * 0.25)
+  ];
+
+  const q75 = sorted[
+    Math.floor((sorted.length - 1) * 0.75)
+  ];
+
+  let pricePosition = "無法判斷";
+
+  if (currentPrice < q25) {
+    pricePosition = "低於Q1，位於歷史價格較低區域";
+  } else if (currentPrice < median(values)) {
+    pricePosition = "介於Q1與中位數之間";
+  } else if (currentPrice <= q75) {
+    pricePosition = "介於中位數與Q3之間";
+  } else {
+    pricePosition = "高於Q3，位於歷史價格較高區域";
+  }
+
   return {
     ...coverage,
 
@@ -217,9 +259,8 @@ function stats(points, currentPrice) {
     high,
 
     median: median(values),
-
-    q25: sorted[Math.floor((sorted.length - 1) * 0.25)],
-    q75: sorted[Math.floor((sorted.length - 1) * 0.75)],
+    q25,
+    q75,
 
     percentile5y: percentile,
 
@@ -232,33 +273,109 @@ function stats(points, currentPrice) {
       ma50 === null ? null : currentPrice > ma50,
 
     aboveMA200:
-      ma200 === null ? null : currentPrice > ma200
+      ma200 === null ? null : currentPrice > ma200,
+
+    medianPosition:
+      currentPrice > median(values)
+        ? "高於歷史樣本中位數"
+        : currentPrice < median(values)
+          ? "低於歷史樣本中位數"
+          : "等於歷史樣本中位數",
+
+    pricePosition
   };
 }
 
 // ---------- 金銀比歷史配對 ----------
 
+// 優先使用完全相同日期。
+// 若日期不同，最多容許相差 3 天，選擇日期最近的紀錄。
+// 每筆黃金及白銀紀錄都只能使用一次，避免重複配對。
+
 function historicalRatio(gold, silver) {
-  const silverMap = new Map(
-    silver.map(p => [p.date, p.price])
+  const usedSilver = new Set();
+  const ratios = [];
+
+  let exactMatches = 0;
+  let nearbyMatches = 0;
+
+  const maxGapDays = 3;
+
+  for (const g of gold) {
+    const gTime = dateNumber(g.date);
+
+    let bestIndex = -1;
+    let bestGap = Infinity;
+
+    // 先尋找完全相同日期
+    for (let i = 0; i < silver.length; i++) {
+      if (usedSilver.has(i)) continue;
+
+      if (silver[i].date === g.date) {
+        bestIndex = i;
+        bestGap = 0;
+        break;
+      }
+    }
+
+    // 找不到完全相同日期，再尋找最近日期
+    if (bestIndex === -1) {
+      for (let i = 0; i < silver.length; i++) {
+        if (usedSilver.has(i)) continue;
+
+        const gap = Math.abs(
+          dateNumber(silver[i].date) - gTime
+        ) / 86400000;
+
+        if (
+          gap <= maxGapDays &&
+          gap < bestGap
+        ) {
+          bestGap = gap;
+          bestIndex = i;
+        }
+      }
+    }
+
+    if (bestIndex === -1) continue;
+
+    const s = silver[bestIndex];
+
+    if (!(g.price > 0 && s.price > 0)) continue;
+
+    usedSilver.add(bestIndex);
+
+    if (bestGap === 0) {
+      exactMatches++;
+    } else {
+      nearbyMatches++;
+    }
+
+    ratios.push({
+      date: g.date,
+      goldDate: g.date,
+      silverDate: s.date,
+      dateGapDays: bestGap,
+      ratio: g.price / s.price
+    });
+  }
+
+  ratios.sort((a, b) =>
+    a.date.localeCompare(b.date)
   );
 
-  return gold
-    .map(p => {
-      const s = silverMap.get(p.date);
-
-      if (!(p.price > 0 && s > 0)) return null;
-
-      return {
-        date: p.date,
-        ratio: p.price / s
-      };
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.date.localeCompare(b.date));
+  return {
+    points: ratios,
+    exactMatches,
+    nearbyMatches,
+    unmatchedGold: gold.length - ratios.length,
+    unmatchedSilver: silver.length - usedSilver.size,
+    maxGapDays
+  };
 }
 
-function ratioStats(ratios, current) {
+function ratioStats(pairing, current) {
+  const ratios = pairing.points;
   const values = ratios.map(p => p.ratio);
 
   const coverage = historyCoverage(
@@ -276,8 +393,10 @@ function ratioStats(ratios, current) {
     if (values.length <= n) return null;
 
     return Number(
-      ((values.at(-1) / values[values.length - 1 - n] - 1) * 100)
-        .toFixed(2)
+      (
+        (values.at(-1) /
+          values[values.length - 1 - n] - 1) * 100
+      ).toFixed(2)
     );
   };
 
@@ -294,9 +413,14 @@ function ratioStats(ratios, current) {
 
     current,
 
-    // 樣本統計，資料不足時絕不稱為五年統計
-    sampleLow: values.length ? Math.min(...values) : null,
-    sampleHigh: values.length ? Math.max(...values) : null,
+    sampleLow: values.length
+      ? Math.min(...values)
+      : null,
+
+    sampleHigh: values.length
+      ? Math.max(...values)
+      : null,
+
     sampleMedian: median(values),
 
     samplePercentile:
@@ -312,15 +436,20 @@ function ratioStats(ratios, current) {
     return20d: returnPct(20),
     return60d: returnPct(60),
 
+    exactMatches: pairing.exactMatches,
+    nearbyMatches: pairing.nearbyMatches,
+    unmatchedGold: pairing.unmatchedGold,
+    unmatchedSilver: pairing.unmatchedSilver,
+    maxGapDays: pairing.maxGapDays,
+
     sampleDescription: enoughForFiveYears
-      ? "歷史資料符合五年統計基本條件"
-      : `目前僅有 ${coverage.spanYears} 年配對資料，不足以代表五年`
+      ? "配對資料符合五年統計基本條件"
+      : `目前配對資料涵蓋 ${coverage.spanYears} 年，不足以代表完整五年`
   };
 }
 
 // ---------- 買進評分 ----------
 
-// 評分組成：
 // 歷史估值 35 分
 // 距離歷史高點 25 分
 // 短中期動能 25 分
@@ -355,6 +484,7 @@ function scoreMetal(name, marketStats) {
   else valueScore = 3;
 
   let drawdownScore = 0;
+
   const dd = Math.abs(
     Math.min(0, s.drawdownFromHigh ?? 0)
   );
@@ -397,12 +527,15 @@ function scoreMetal(name, marketStats) {
     trendScore
   );
 
+  // 買進結論只能由程式產生，AI 不得覆寫。
   let action;
 
   if (
     total >= 70 &&
-    (s.aboveMA20 === true ||
-      (s.return20d !== null && s.return20d > 0))
+    (
+      s.aboveMA20 === true ||
+      (s.return20d !== null && s.return20d > 0)
+    )
   ) {
     action = "可考慮分批布局";
   } else if (total >= 45) {
@@ -411,37 +544,45 @@ function scoreMetal(name, marketStats) {
     action = "觀望，避免追高";
   }
 
-  const reasons = [];
+  const reasons = [
+    `歷史估值 ${valueScore}/35 分`,
+    `距離歷史高點 ${drawdownScore}/25 分`,
+    `短中期動能 ${momentumScore}/25 分`,
+    `中長期趨勢 ${trendScore}/15 分`
+  ];
 
-  reasons.push(`歷史估值 ${valueScore}/35 分`);
-  reasons.push(`距離歷史高點 ${drawdownScore}/25 分`);
-  reasons.push(`短中期動能 ${momentumScore}/25 分`);
-  reasons.push(`中長期趨勢 ${trendScore}/15 分`);
-
-  if (s.return20d < 0 && s.return60d < 0) {
-    reasons.push("20日及60日報酬率均為負值，仍須留意下跌趨勢");
+  if (
+    s.return20d < 0 &&
+    s.return60d < 0
+  ) {
+    reasons.push(
+      "20日及60日報酬率均為負值，仍須留意下跌趨勢"
+    );
   }
 
   if (s.aboveMA200 === false) {
-    reasons.push("價格低於200日均線，長期趨勢尚未確認轉強");
+    reasons.push(
+      "價格低於200日均線，長期趨勢尚未確認轉強"
+    );
+  }
+
+  if (p > 75) {
+    reasons.push(
+      "歷史價格分位偏高，不宜解讀為長期低估"
+    );
   }
 
   return {
     metal: name,
-
     score: total,
-
     action,
-
     confidence: "中",
-
     components: {
       value: valueScore,
       drawdown: drawdownScore,
       momentum: momentumScore,
       trend: trendScore
     },
-
     reasons
   };
 }
@@ -482,18 +623,15 @@ function validateMarket(market) {
     }
 
     if (
-      s.median !== undefined &&
-      s.currentPrice > s.median
+      Number.isFinite(s.median) &&
+      Number.isFinite(s.currentPrice)
     ) {
-      // 這是資訊，不是錯誤
-      s.medianPosition = "高於歷史樣本中位數";
-    } else if (
-      s.median !== undefined &&
-      s.currentPrice < s.median
-    ) {
-      s.medianPosition = "低於歷史樣本中位數";
-    } else {
-      s.medianPosition = "接近歷史樣本中位數";
+      s.medianPosition =
+        s.currentPrice > s.median
+          ? "高於歷史樣本中位數"
+          : s.currentPrice < s.median
+            ? "低於歷史樣本中位數"
+            : "等於歷史樣本中位數";
     }
   }
 
@@ -530,10 +668,9 @@ async function getMarketData() {
   const goldStats = stats(gp, gold);
   const silverStats = stats(sp, silver);
 
-  const ratios = historicalRatio(gp, sp);
+  const pairing = historicalRatio(gp, sp);
   const currentRatio = gold / silver;
-
-  const rStats = ratioStats(ratios, currentRatio);
+  const rStats = ratioStats(pairing, currentRatio);
 
   const market = {
     time: new Date().toISOString(),
@@ -562,11 +699,15 @@ async function getMarketData() {
       silver: historyCoverage(sp),
 
       ratio: {
-        count: ratios.length,
-        firstDate: ratios[0]?.date || null,
-        latestDate: ratios.at(-1)?.date || null,
+        count: pairing.points.length,
+        firstDate: pairing.points[0]?.date || null,
+        latestDate: pairing.points.at(-1)?.date || null,
         spanYears: rStats.spanYears,
-        sufficient: rStats.sufficient
+        sufficient: rStats.sufficient,
+        exactMatches: pairing.exactMatches,
+        nearbyMatches: pairing.nearbyMatches,
+        unmatchedGold: pairing.unmatchedGold,
+        unmatchedSilver: pairing.unmatchedSilver
       }
     },
 
@@ -587,7 +728,7 @@ async function getMarketData() {
   return market;
 }
 
-// ---------- 固定量化結論 ----------
+// ---------- 程式固定量化結論 ----------
 
 function formatSystemAnalysis(market) {
   const lines = [];
@@ -599,12 +740,13 @@ function formatSystemAnalysis(market) {
     const s = market[key];
     const score = market.scores[key];
 
-    lines.push(`【${label}量化評分】`);
+    lines.push(`【${label}量化評分與買進結論】`);
 
     if (score.score === null) {
-      lines.push(`評分：無法評分`);
-      lines.push(`結論：${score.action}`);
+      lines.push("評分：無法評分");
+      lines.push(`系統結論：${score.action}`);
       lines.push(`原因：${score.reason}`);
+      lines.push("");
       continue;
     }
 
@@ -616,7 +758,27 @@ function formatSystemAnalysis(market) {
     );
 
     lines.push(
-      `距五年樣本高點：${s.drawdownFromHigh}%`
+      `歷史價格位置：${s.pricePosition}`
+    );
+
+    lines.push(
+      `現價：${formatNumber(s.currentPrice)}`
+    );
+
+    lines.push(
+      `歷史Q1：${formatNumber(s.q25)}`
+    );
+
+    lines.push(
+      `歷史中位數：${formatNumber(s.median)}`
+    );
+
+    lines.push(
+      `歷史Q3：${formatNumber(s.q75)}`
+    );
+
+    lines.push(
+      `距歷史樣本高點回撤：${s.drawdownFromHigh}%`
     );
 
     lines.push(
@@ -632,43 +794,66 @@ function formatSystemAnalysis(market) {
     );
 
     lines.push(
+      `20日均線：${formatNumber(s.ma20)}`
+    );
+
+    lines.push(
+      `50日均線：${formatNumber(s.ma50)}`
+    );
+
+    lines.push(
+      `200日均線：${formatNumber(s.ma200)}`
+    );
+
+    lines.push(
       `現價與歷史中位數：${s.medianPosition}`
     );
 
     lines.push(
       `評分細項：${score.reasons.join("；")}`
     );
+
+    lines.push("");
   }
 
   const r = market.ratioHistory;
 
   lines.push("【金銀比量化資料】");
-  lines.push(`目前金銀比：${market.ratio.toFixed(2)}`);
+  lines.push(`目前金銀比：${formatNumber(market.ratio)}`);
   lines.push(`配對樣本數：${r.count}`);
-  lines.push(`配對樣本期間：${r.firstDate || "無"} 至 ${r.latestDate || "無"}`);
+  lines.push(
+    `配對樣本期間：${r.firstDate || "無"} 至 ${r.latestDate || "無"}`
+  );
   lines.push(`配對樣本年數：${r.spanYears}`);
-  lines.push(`樣本中位數：${r.sampleMedian?.toFixed(2) ?? "無"}`);
+  lines.push(`樣本中位數：${formatNumber(r.sampleMedian)}`);
+  lines.push(`樣本低點：${formatNumber(r.sampleLow)}`);
+  lines.push(`樣本高點：${formatNumber(r.sampleHigh)}`);
   lines.push(`樣本百分位：${r.samplePercentile ?? "無"}`);
-
-  lines.push(
-    `五年統計資格：${r.sufficient ? "符合" : "不符合"}`
-  );
-
-  lines.push(
-    `說明：${r.sampleDescription}`
-  );
+  lines.push(`完全相同日期配對：${r.exactMatches}`);
+  lines.push(`相差日期配對：${r.nearbyMatches}`);
+  lines.push(`未配對黃金紀錄：${r.unmatchedGold}`);
+  lines.push(`未配對白銀紀錄：${r.unmatchedSilver}`);
+  lines.push(`五年統計資格：${r.sufficient ? "符合" : "不符合"}`);
+  lines.push(`說明：${r.sampleDescription}`);
 
   if (market.validationErrors.length) {
+    lines.push("");
     lines.push("【數據檢查警告】");
     lines.push(...market.validationErrors);
   } else {
+    lines.push("");
     lines.push("【數據檢查】基本邏輯檢查通過");
   }
+
+  lines.push("");
+  lines.push("【買進結論權限】");
+  lines.push("以上黃金與白銀買進結論由程式量化評分產生。");
+  lines.push("AI 僅負責市場解讀，不得覆寫或取代程式結論。");
 
   return lines.join("\n");
 }
 
-// ---------- AI 市場分析 ----------
+// ---------- AI 市場解讀 ----------
 
 async function analyze(env, market) {
   if (!env.AI) {
@@ -680,46 +865,40 @@ async function analyze(env, market) {
 
 請使用繁體中文。
 
-你的工作是解釋市場資料，不是重新計算數字。
+你的工作只有「解讀市場資料」，不得提供買進、賣出或加碼操作結論。
 
 【最高優先規則】
-1. 所有價格、報酬率、均線、歷史百分位及買進分數，以程式提供的數值為準。
+1. 所有價格、報酬率、均線、歷史百分位，以程式提供的數值為準。
 2. 不得自行編造任何數字。
-3. 不得修改程式計算的買進分數與結論。
-4. 不得將樣本統計說成五年統計。
-5. 金銀比歷史資料不足時，必須明確承認不足。
-6. 現價高於中位數時，不得說現價低於中位數。
-7. 現價低於中位數時，不得說現價高於中位數。
-8. 不可只因價格下跌就判斷超跌或適合買進。
-9. 不可保證未來漲跌或獲利。
+3. 不得自行計算或修改程式的買進分數。
+4. 不得自行給出買進、賣出、加碼、減碼或分批布局建議。
+5. 不得將樣本統計說成五年統計。
+6. 金銀比歷史資料不足時，必須明確承認不足。
+7. 現價高於中位數時，不得說現價低於中位數。
+8. 現價低於中位數時，不得說現價高於中位數。
+9. 不可只因價格下跌就判斷超跌或便宜。
+10. 不可保證未來漲跌或獲利。
+11. 不可把美元兌台幣上升，解讀成國際金銀價格折價。
+12. 不得提出沒有資料支持的價格關卡。
 
 【使用者策略】
 黃金：長期保值底倉。
 白銀：主要獲利部位。
-
-【買進評分制度】
-歷史估值35分。
-距離歷史高點25分。
-短中期動能25分。
-中長期趨勢15分。
-
-總分100分。
-
-程式已經完成評分，請直接採用程式的分數與結論。
 
 【請分析】
 一、今日市場摘要。
 二、黃金：價格位置、趨勢、風險。
 三、白銀：價格位置、趨勢、風險。
 四、金銀比：目前相對位置與資料限制。
-五、白銀是否出現相對補漲條件。
-六、台幣匯率影響。
+五、白銀相對黃金的強弱變化。
+六、台幣匯率對台灣買家的換算成本影響。
 七、未來應觀察的市場條件。
 八、整體風險及資料可信度。
 
 請將事實與推論分開。
 
-請不要重複輸出大量數字。
+不要輸出買進或賣出結論。
+不要重複輸出大量數字。
 不要自行提出沒有資料支持的價格關卡。
 
 【完整程式計算資料】
@@ -731,7 +910,7 @@ ${JSON.stringify(market)}
       {
         role: "system",
         content:
-          "你是重視數據正確性、風險管理與歷史統計的貴金屬分析師。"
+          "你只負責解讀市場資料，不負責產生買賣建議。必須遵守提供的數字。"
       },
       {
         role: "user",
@@ -837,24 +1016,25 @@ async function dailyReport(env) {
 
     const market = await getMarketData();
 
-    stage = "AI 市場分析";
+    stage = "AI 市場解讀";
 
     const aiReport = await analyze(env, market);
 
     const systemReport = formatSystemAnalysis(market);
 
     const message =
-      `【AI 金銀市場每日分析 v2】\n` +
+      `【AI 金銀市場每日分析 v3】\n` +
       `資料時間：${market.time}\n\n` +
 
-      `黃金 XAU/USD：${market.xauUsd}\n` +
-      `白銀 XAG/USD：${market.xagUsd}\n` +
-      `金銀比：${market.ratio.toFixed(2)}\n` +
-      `USD/TWD：${market.usdTwd ?? "資料不足"}\n\n` +
+      `黃金 XAU/USD：${formatNumber(market.xauUsd, 2)}\n` +
+      `白銀 XAG/USD：${formatNumber(market.xagUsd, 2)}\n` +
+      `金銀比：${formatNumber(market.ratio)}\n` +
+      `USD/TWD：${formatNumber(market.usdTwd, 4)}\n` +
+      `黃金台幣換算：${formatNumber(market.xauTwdPerOz, 0)} 元/盎司\n\n` +
 
       `【AI 市場解讀】\n${aiReport}\n\n` +
 
-      `【程式量化評分與數據驗證】\n${systemReport}\n\n` +
+      `【程式量化評分與正式買進結論】\n${systemReport}\n\n` +
 
       `資料來源：XAUS、Standard Bullion\n` +
       `提醒：量化評分為技術參考，不保證未來表現。`;
@@ -1051,8 +1231,8 @@ async function hourlyCheck(env) {
       `黃金變動：${goldMove.toFixed(2)}%\n` +
       `白銀變動：${silverMove.toFixed(2)}%\n` +
       `金銀比變動：${ratioMove.toFixed(2)}%\n\n` +
-      `${aiReport}\n\n` +
-      `【程式量化評分】\n${systemReport}`
+      `【AI 市場解讀】\n${aiReport}\n\n` +
+      `【程式量化評分與正式結論】\n${systemReport}`
     );
   }
 }
