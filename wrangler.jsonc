@@ -1,0 +1,30 @@
+
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "gold-silver-monitor-tw-2026",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-08",
+  "assets": {
+    "directory": ".",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/api/*",
+      "/webhook"
+    ]
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "SETTINGS",
+      "id": "179aadbf0eb84b2b9470a44632266b7a"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "0 0 * * *",
+      "0 * * * *"
+    ]
+  }
+}
